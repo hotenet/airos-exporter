@@ -8,20 +8,41 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"github.com/tidwall/gjson"
 )
 
+// session is the state kept for one device: its cookies, and whether it refused the credentials.
+type session struct {
+	mu      sync.Mutex
+	cookies []string
+	refused bool
+}
+
 type handler struct {
-	config    UbntConfig
-	cookies   []string
+	config   UbntConfig
+	mu       sync.Mutex
+	sessions map[string]*session
 }
 
 func NewHandler(config UbntConfig) *handler {
 	return &handler{
-		config: config,
-		cookies: []string{},
+		config:   config,
+		sessions: map[string]*session{},
 	}
+}
+
+func (h *handler) session(t target) *session {
+	key := fmt.Sprintf("%s://%s:%s", t.Scheme, t.Host, t.Port)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s, ok := h.sessions[key]
+	if !ok {
+		s = &session{}
+		h.sessions[key] = s
+	}
+	return s
 }
 
 func (h *handler) buildClient(skipSSL bool) *http.Client {
@@ -52,7 +73,7 @@ func (h *handler) buildLoginRequest(t target) (*http.Request, error) {
 	return req, nil
 }
 
-func (h *handler) buildStatusRequest(t target) (*http.Request, error) {
+func (h *handler) buildStatusRequest(t target, s *session) (*http.Request, error) {
 	req, err := http.NewRequest(
 		http.MethodGet,
 		fmt.Sprintf("%s://%s:%s/status.cgi", t.Scheme, t.Host, t.Port),
@@ -62,7 +83,7 @@ func (h *handler) buildStatusRequest(t target) (*http.Request, error) {
 		return nil, err
 	}
 	cookie_parts := []string{}
-	for _, c := range h.cookies {
+	for _, c := range s.cookies {
 		parts := strings.Split(c, ";")
 		cookie_parts = append(cookie_parts, parts[0])
 	}
@@ -71,8 +92,12 @@ func (h *handler) buildStatusRequest(t target) (*http.Request, error) {
 }
 
 
-func (h *handler) login(t target) error {
+func (h *handler) login(t target, s *session) error {
 	log := slog.With("endpoint", "login", "target", t)
+	if s.refused {
+		// a refused login is a failed admin login on the device: never repeat it until restart
+		return fmt.Errorf("credentials already refused by this device, no new login until restart")
+	}
 	log.Debug("starting query")
 	req, err := h.buildLoginRequest(t)
 	if err != nil {
@@ -84,21 +109,25 @@ func (h *handler) login(t target) error {
 		log.Error("could not create client", "cause", err)
 		return err
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		s.refused = true
+	}
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("unexpected http status code '%d'", resp.StatusCode)
 		log.Error("error on query", "cause", err)
 		return err
 	}
-	h.cookies = resp.Header.Values("Set-Cookie")
+	s.cookies = resp.Header.Values("Set-Cookie")
 	log.Debug("query done")
 	return nil
 }
 
 
-func (h *handler) getStatus(t target, retriable bool) (string, error) {
+func (h *handler) getStatus(t target, s *session, retriable bool) (string, error) {
 	log := slog.With("endpoint", "status", "target", t, "retriable", retriable)
 	log.Debug("starting query")
-	req, err := h.buildStatusRequest(t)
+	req, err := h.buildStatusRequest(t, s)
 	if err != nil {
 		log.Error("could not create request", "cause", err)
 		return "", err
@@ -108,18 +137,18 @@ func (h *handler) getStatus(t target, retriable bool) (string, error) {
 		log.Error("could not create client", "cause", err)
 		return "", err
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("unexpected http status %d", resp.StatusCode)
 		if resp.StatusCode == http.StatusForbidden && retriable {
-			err = h.login(t)
+			err = h.login(t, s)
 			if err == nil {
-				return h.getStatus(t, false)
+				return h.getStatus(t, s, false)
 			}
 		}
 		log.Error("error on query", "cause", err)
 		return "", err
 	}
-	defer resp.Body.Close()
 	content, err := io.ReadAll(resp.Body)
 	if err != nil {
 		log.Error("could not read response", "cause", err)
@@ -167,7 +196,10 @@ func getRadioSettings(idx int64, nss int64) []string {
 }
 
 func (h *handler) Update(set *metricSet, t target) {
-	data, err := h.getStatus(t, true)
+	s := h.session(t)
+	s.mu.Lock()
+	data, err := h.getStatus(t, s, true)
+	s.mu.Unlock()
 
 	set.ScrapeError.Set(0)
 	if err != nil {
