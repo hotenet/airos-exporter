@@ -144,3 +144,79 @@ func TestRefusedLoginIsNotRepeated(t *testing.T) {
 		t.Error("a refusal on one device must not block another")
 	}
 }
+
+// payloadDevice serves a fixed status.cgi payload after login.
+func payloadDevice(t *testing.T, payload string) target {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth" {
+			http.SetCookie(w, &http.Cookie{Name: "AIROS", Value: "tok", Path: "/"})
+			return
+		}
+		if c, err := r.Cookie("AIROS"); err != nil || c.Value != "tok" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		fmt.Fprint(w, payload)
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	parts := strings.Split(u.Host, ":")
+	return target{Scheme: "https", Host: parts[0], Port: parts[1], InsecureSkipVerify: true}
+}
+
+func chainSignals(t *testing.T, payload string) map[string]bool {
+	t.Helper()
+	h := NewHandler(UbntConfig{Username: "u", Password: "p"})
+	set := NewMetricSet("")
+	h.Update(set, payloadDevice(t, payload))
+	families, err := set.Registry().Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, f := range families {
+		if f.GetName() != "ubnt_cnx_peer_chain_signal_dbm" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			got[labels["peer"]+"/"+labels["chain"]] = true
+		}
+	}
+	return got
+}
+
+// chainrssi may list more chains than chain_names names (or chain_names may
+// be absent): the unnamed entries must be skipped, not crash the scrape.
+func TestChainRssiLongerThanChainNames(t *testing.T) {
+	payload := `{"host":{"hostname":"B1E"},
+		"chain_names":[{"name":"Chain 0"}],
+		"wireless":{"sta":[{"signal":-48,"rssi":48,"chainrssi":[-50,-52],
+			"remote":{"signal":-49,"rssi":47,"chainrssi":[-51,-53]}}]}}`
+	got := chainSignals(t, payload)
+	if !got["local/Chain 0"] || !got["remote/Chain 0"] {
+		t.Errorf("chain signals = %v, want local and remote Chain 0", got)
+	}
+	if len(got) != 2 {
+		t.Errorf("chain signals = %v, want only the named chain", got)
+	}
+}
+
+// A zero (inactive) chain must not hide the chains after it.
+func TestZeroChainDoesNotHideLaterChains(t *testing.T) {
+	payload := `{"host":{"hostname":"B1E"},
+		"chain_names":[{"name":"Chain 0"},{"name":"Chain 1"}],
+		"wireless":{"sta":[{"signal":-48,"rssi":48,"chainrssi":[0,-52],
+			"remote":{"signal":-49,"rssi":47,"chainrssi":[0,-53]}}]}}`
+	got := chainSignals(t, payload)
+	if !got["local/Chain 1"] || !got["remote/Chain 1"] {
+		t.Errorf("chain signals = %v, want local and remote Chain 1", got)
+	}
+	if got["local/Chain 0"] || got["remote/Chain 0"] {
+		t.Errorf("chain signals = %v, zero chain should be skipped", got)
+	}
+}
