@@ -333,8 +333,10 @@ func (h *handler) Update(set *metricSet, t target) {
 		// peer chain signals
 		value.Get("chainrssi").ForEach(func(ckey, jChainRSSI gjson.Result) bool{
 			chainRSSI := jChainRSSI.Float()
-			if chainRSSI == 0 {
-				return false
+			if chainRSSI == 0 || ckey.Int() >= int64(len(chains)) {
+				// inactive chain, or no name for it in chain_names: skip
+				// this entry only, later chains may still be valid
+				return true
 			}
 			rssi := value.Get("rssi").Float()
 			signal := value.Get("signal").Float()
@@ -349,8 +351,10 @@ func (h *handler) Update(set *metricSet, t target) {
 
 		value.Get("remote.chainrssi").ForEach(func(ckey, jChainRSSI gjson.Result) bool{
 			chainRSSI := jChainRSSI.Float()
-			if chainRSSI == 0 {
-				return false
+			if chainRSSI == 0 || ckey.Int() >= int64(len(chains)) {
+				// inactive chain, or no name for it in chain_names: skip
+				// this entry only, later chains may still be valid
+				return true
 			}
 			rssi := value.Get("remote.rssi").Float()
 			signal := value.Get("remote.signal").Float()
